@@ -120,7 +120,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_barycentrics, set_host_max_wave, set_host_min_wave, set_host_rdna, with_shader_name};
+pub(crate) use lower::host_barycentrics;
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -134,21 +135,18 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
 ///
-/// With the `diagnostics` feature, `VICTORY_SHADER_LOOP_LIMIT` (decimal or
-/// `0x` hex, at least 1) sets it instead. A loop that hits the limit in
-/// every lane of a full-screen pass still runs for seconds (2^20 times a
-/// 4K screen is about 10^13 iterations); a much lower limit shows whether
-/// such loops are what makes a frame slow. The value is part of the
-/// translation, so the shader cache must key on it (`victory-gpu`'s does).
+/// `VICTORY_SHADER_LOOP_LIMIT` (decimal or `0x` hex, at least 1) sets it
+/// instead, in every build. A loop that hits the limit in every lane of a
+/// full-screen pass still runs for seconds (2^20 times a 4K screen is about
+/// 10^13 iterations); a much lower limit shows whether such loops are what
+/// makes a frame slow. On an Arc A770 a pass ran for over 15 minutes with
+/// the card at 100 % and was never reset (the driver preempts it, so
+/// Windows does not count it as hung): the title froze for good. The value
+/// is part of the translation, so the shader cache keys on it
+/// (`victory-gpu`'s does).
 pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        if cfg!(feature = "diagnostics") {
-            parse_loop_limit(std::env::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref())
-        } else {
-            lower::LOOP_LIMIT
-        }
-    })
+    *LIMIT.get_or_init(|| parse_loop_limit(std::env::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref()))
 }
 
 /// Whether a pixel shader's helper lane reads its own value where the console reads the first
@@ -559,6 +557,19 @@ fn emit_once(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
+    // Halves meeting on their own ([`lower::meet_on_own`]) that cannot meet where a lane mask is
+    // exchanged: the same program with group barriers and the exit drain (exact). Without it
+    // such programs were not translated at all (6 of 300 compute programs: their dispatches
+    // dropped).
+    let original = match original {
+        Err(ShaderError::Unsupported { what, .. })
+            if what.starts_with("a lane mask exchanged after its block") && lower::meet_on_own() && lower::drained_dropped() =>
+        {
+            lower::take_needs();
+            lower::with_barriers_drained(|| emit_program(c, native, p, st, io, res))
+        }
+        other => other,
+    };
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -725,6 +736,30 @@ fn emit_once(
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
                         }
+                    }
+                }
+                // Halves that could not meet on their own ([`lower::meet_on_own`]): the exact
+                // forms again with group barriers, made safe by the exit drain, before anything
+                // approximate (but for the programs listed to stay approximate).
+                if lower::meet_on_own() && !lower::prefer_local() && lower::drained_forms() {
+                    let bases = [
+                        ("without skips, scalars followed, drained", deep.as_ref()),
+                        ("without skips, drained", forms[1].1.as_ref()),
+                        ("without early-outs, drained", forms[0].1.as_ref()),
+                    ];
+                    for (name, f) in bases {
+                        if let Some((p, st, io, res)) = f {
+                            let again = lower::with_barriers_drained(|| emit_program(c, native, p, st, io, res));
+                            report(name, &again);
+                            if done(&again) {
+                                return again.map(|(shader, _)| shader);
+                            }
+                        }
+                    }
+                    let again = lower::with_barriers_drained(|| emit_program(c, native, p, st, io, res));
+                    report("drained", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
                     }
                 }
                 if strict {

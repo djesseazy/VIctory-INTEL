@@ -274,6 +274,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
+    // Intel Arc: by a compute program in the next prelude, a list later.
+    if alias_shader() {
+        return queue_conversion(placed, source, through);
+    }
     let first = list.first_use(placed as usize);
     // The source's first use in the list records nothing (its prelude
     // brings it to the state); a use in another way since the last copy
@@ -317,6 +321,44 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     );
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    // Intel Arc (`VICTORY_ALIAS_DIRECT`, on there unless `0`): texture to
+    // texture, part by part, no buffer. D3D copies between a 32-bit format
+    // and R9G9B9E5 of the same texel width as raw bits (the formats it
+    // reinterprets in copies); the copy of the written texture into the
+    // buffer never ended on the Arc (device-removed data, four runs), so the
+    // alias copies were off there and the lighting read through those views
+    // stood still: stale tiles over the skin.
+    if alias_direct() {
+        // Every shader write done, then the source through the common state
+        // and back: the driver resolves whatever it keeps compressed for
+        // shader writes there. Without it the copy from the source never
+        // ended on an Arc A770, into a buffer or into the texture.
+        let at = crate::host::legal_state(from, COPY_SOURCE);
+        let state = D3D12_RESOURCE_STATES(at as i32);
+        let all_writes = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        };
+        // SAFETY: an open list and a live texture in `state`.
+        unsafe {
+            list.list.ResourceBarrier(&[
+                all_writes,
+                crate::host::transition(from, state, common),
+            ]);
+            list.list.ResourceBarrier(&[crate::host::transition(from, common, state)]);
+        }
+        for index in 0..through.parts.len() {
+            // SAFETY: an open list and two live textures in the copy states.
+            unsafe { list.list.CopyTextureRegion(&part(to, index), 0, 0, 0, &part(from, index), None) };
+        }
+        list.keep(&through.buffer);
+        if let Some(before) = before
+            && before & TARGET_OR_UNORDERED != 0
+        {
+            crate::list::ensure_state(list, source, before);
+        }
+        return true;
+    }
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
@@ -345,6 +387,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         crate::list::ensure_state(list, source, before);
     }
     true
+}
+
+/// Whether alias copies go texture to texture ([`alias`]): `VICTORY_ALIAS_DIRECT=1`
+/// (off by default). An experiment: on an Arc A770 that copy never ended
+/// either, even after a UAV barrier and a trip through the common state
+/// (diag, two runs): any copy that reads the written texture stops the card.
+pub(crate) fn alias_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_DIRECT").is_ok_and(|v| v == "1"))
 }
 
 /// Whether a texture refresh that finds the runtime remapping title memory
@@ -1227,6 +1278,10 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
         };
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| {
+            format!("zeros of subresource {i} of a texture the title copies into ({}x{} format {:?})", d.Width, d.Height, d.Format)
+        });
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
@@ -1295,6 +1350,10 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| {
+                format!("zeros of new level {level} ({}x{} format {:?}, levels on demand)", d.Width, d.Height, d.Format)
+            });
             // SAFETY: an open list; both locations name live resources.
             unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
@@ -2703,5 +2762,268 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+/// Alias copies by a compute program in the next list's prelude, Intel Arc
+/// (`VICTORY_ALIAS_SHADER`: `1` yes, `0` no; unset, on an Intel card). There
+/// any copy that reads the written texture (R32_UINT, for an R9G9B9E5 view
+/// of the light the skin and the hair are lit by) stopped the card, into a
+/// buffer or into the other texture, so the alias copies were off and those
+/// views stood still: tiles of old light over the skin. A shader reads the
+/// texture as a shader resource, writes its texels into the copy buffer
+/// laid out as the view's texture, which a copy then fills. A list later:
+/// the view shows what the source held when the next list started.
+pub(crate) fn alias_shader() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_ALIAS_SHADER").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => host().is_some_and(|h| crate::indirect::intel(&h.device)),
+    })
+}
+
+/// A conversion waiting for a prelude ([`alias_shader`]).
+pub(crate) struct Conversion {
+    pub(crate) from: Arc<crate::resource::HostTexture>,
+    pub(crate) to: Arc<crate::resource::HostTexture>,
+    through: Arc<Through>,
+}
+
+static CONVERSIONS: Mutex<Vec<Conversion>> = Mutex::new(Vec::new());
+
+/// Queues the conversion of `source` into `placed` for the next prelude
+/// (once per placed texture until then).
+fn queue_conversion(placed: This, source: This, through: Arc<Through>) -> bool {
+    let (Some(from), Some(to)) = (crate::resource::host_copy(source), crate::resource::host_copy(placed)) else {
+        return false;
+    };
+    // SAFETY: a live texture.
+    let d = unsafe { from.texture.GetDesc() };
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || shader_format(d.Format).is_none() {
+        return false;
+    }
+    let mut queued = CONVERSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if !queued.iter().any(|c| Arc::ptr_eq(&c.to, &to)) {
+        queued.push(Conversion { from, to, through });
+    }
+    true
+}
+
+/// The conversions queued so far, for a prelude.
+pub(crate) fn take_conversions() -> Vec<Conversion> {
+    if !alias_shader() {
+        return Vec::new();
+    }
+    std::mem::take(&mut *CONVERSIONS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The view format and program of a source texture: its texels as raw
+/// 32-bit words, read as unsigned integers or as floats.
+fn shader_format(
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+) -> Option<(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, bool)> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    match format.0 {
+        39 | 42 => Some((DXGI_FORMAT_R32_UINT, false)),
+        43 => Some((DXGI_FORMAT_R32_SINT, false)),
+        41 => Some((DXGI_FORMAT_R32_FLOAT, true)),
+        _ => None,
+    }
+}
+
+const CONVERT: &str = r#"
+#define ROOT "RootConstants(num32BitConstants=6, b0), DescriptorTable(SRV(t0), UAV(u0))"
+cbuffer Part : register(b0) { uint width; uint height; uint pitch; uint offset; uint slice; uint mip; };
+#ifdef FLOATS
+Texture2DArray<float> src : register(t0);
+#define TEXEL(c) asuint(src.Load(c))
+#else
+Texture2DArray<uint> src : register(t0);
+#define TEXEL(c) src.Load(c)
+#endif
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(ROOT)]
+[numthreads(8, 8, 1)]
+void convert(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) return;
+    dst.Store(offset + id.y * pitch + id.x * 4, TEXEL(int4(id.x, id.y, slice, mip)));
+}
+"#;
+
+/// The conversion's root signature, pipelines (words, floats) and view heap.
+struct Converter {
+    root: ID3D12RootSignature,
+    pipelines: [ID3D12PipelineState; 2],
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: std::sync::atomic::AtomicU32,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Converter {}
+// SAFETY: as above.
+unsafe impl Sync for Converter {}
+
+const CONVERT_VIEWS: u32 = 4096;
+
+fn converter() -> Option<&'static Converter> {
+    static MADE: std::sync::OnceLock<Option<Converter>> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| {
+        let made = (|| -> windows::core::Result<Converter> {
+            let device = &host().ok_or_else(windows::core::Error::empty)?.device;
+            let words = crate::host::compile(CONVERT, windows::core::s!("convert"), windows::core::s!("cs_5_1"))?;
+            let floats = crate::host::compile(
+                &format!("#define FLOATS 1\n{CONVERT}"),
+                windows::core::s!("convert"),
+                windows::core::s!("cs_5_1"),
+            )?;
+            // SAFETY: plain object creation from live descriptions.
+            unsafe {
+                let root: ID3D12RootSignature = device.CreateRootSignature(0, &words[..])?;
+                let make = |code: &[u8]| -> windows::core::Result<ID3D12PipelineState> {
+                    device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                        ..Default::default()
+                    })
+                };
+                let pipelines = [make(&words)?, make(&floats)?];
+                let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: CONVERT_VIEWS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })?;
+                Ok(Converter {
+                    cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                    gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                    step: device.GetDescriptorHandleIncrementSize(kind),
+                    views,
+                    root,
+                    pipelines,
+                    next: std::sync::atomic::AtomicU32::new(0),
+                })
+            }
+        })();
+        match made {
+            Ok(c) => {
+                tracing::info!("alias copies by a compute program in the preludes (VICTORY_ALIAS_SHADER)");
+                Some(c)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no program for the alias copies: their views stay as they are");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+/// Records `conversions` into `list` (a prelude): each source in the
+/// non-pixel shader resource state and each view's texture in the copy
+/// destination state already; their buffers rest in the common state.
+pub(crate) fn record_conversions(list: &ID3D12GraphicsCommandList, conversions: &[Conversion]) {
+    let (Some(c), Some(host)) = (converter(), host()) else {
+        return;
+    };
+    let (common, uav, read) = (
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    );
+    // SAFETY: an open direct list; our heap, root signature and pipelines;
+    // live textures and buffers in the states named above.
+    unsafe {
+        list.SetDescriptorHeaps(&[Some(c.views.clone())]);
+        list.SetComputeRootSignature(&c.root);
+        let to_uav: Vec<_> = conversions.iter().map(|v| crate::host::transition(&v.through.buffer, common, uav)).collect();
+        list.ResourceBarrier(&to_uav);
+        for v in conversions {
+            let d = v.from.texture.GetDesc();
+            let Some((format, floats)) = shader_format(d.Format) else { continue };
+            list.SetPipelineState(&c.pipelines[usize::from(floats)]);
+            let mips = u32::from(d.MipLevels.max(1));
+            let bytes = v.through.buffer.GetDesc().Width;
+            for (index, (_, row)) in v.through.parts.iter().enumerate() {
+                let (mip, slice) = (index as u32 % mips, index as u32 / mips);
+                let slot = c.next.fetch_add(2, std::sync::atomic::Ordering::Relaxed) % (CONVERT_VIEWS - 1);
+                let cpu = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.cpu + ((slot + k) * c.step) as usize };
+                host.device.CreateShaderResourceView(
+                    &v.from.texture,
+                    Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: format,
+                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: mips,
+                                FirstArraySlice: 0,
+                                ArraySize: u32::from(d.DepthOrArraySize.max(1)),
+                                ..Default::default()
+                            },
+                        },
+                    }),
+                    cpu(0),
+                );
+                host.device.CreateUnorderedAccessView(
+                    &v.through.buffer,
+                    None,
+                    Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_UAV {
+                                FirstElement: 0,
+                                NumElements: (bytes / 4) as u32,
+                                StructureByteStride: 0,
+                                CounterOffsetInBytes: 0,
+                                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                            },
+                        },
+                    }),
+                    cpu(1),
+                );
+                let f = row.Footprint;
+                let words = [f.Width, f.Height, f.RowPitch, row.Offset as u32, slice, mip];
+                list.SetComputeRoot32BitConstants(0, 6, words.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: c.gpu + u64::from(slot * c.step) });
+                list.Dispatch(f.Width.div_ceil(8), f.Height.div_ceil(8), 1);
+            }
+        }
+        let mut after = vec![D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }];
+        after.extend(conversions.iter().map(|v| crate::host::transition(&v.through.buffer, uav, read)));
+        list.ResourceBarrier(&after);
+        for v in conversions {
+            if shader_format(v.from.texture.GetDesc().Format).is_none() {
+                continue;
+            }
+            for (index, (_, row)) in v.through.parts.iter().enumerate() {
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&v.to.texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index as u32 },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&v.through.buffer),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *row },
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+        }
+        let back: Vec<_> = conversions.iter().map(|v| crate::host::transition(&v.through.buffer, read, common)).collect();
+        list.ResourceBarrier(&back);
+    }
+}
+
+impl Conversion {
+    /// The objects the prelude must hold until it has run.
+    pub(crate) fn objects(&self) -> [&ID3D12Resource; 3] {
+        [&self.from.texture, &self.to.texture, &self.through.buffer]
     }
 }

@@ -446,7 +446,8 @@ pub(crate) fn twin_plane_resource<'a>(
 /// otherwise. `VICTORY_DEPTH_TWINS=0` makes none (such views stay null),
 /// `VICTORY_DEPTH_TWINS=stencil` only those of formats with a stencil
 /// plane, `VICTORY_DEPTH_TWINS=nodepth` none for the depth planes of such
-/// formats.
+/// formats, `VICTORY_DEPTH_TWINS=nostencil` none for formats with a stencil
+/// plane (their copies hung an Arc A770).
 #[cfg(windows)]
 fn twin_texture(
     desc: &ResourceDesc,
@@ -476,6 +477,34 @@ fn twin_texture(
     let stencil_only = *STENCIL_ONLY
         .get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_some_and(|v| v == "stencil"));
     if !stencil && stencil_only {
+        return None;
+    }
+    // `VICTORY_DEPTH_TWINS=nostencil`: no twins for formats with a stencil
+    // plane, those of one-plane depth formats as always. A stencil plane and
+    // its twin are copied through a buffer (`CopyTextureRegion`, plane by
+    // plane); on an Arc A770 such a copy never ended: the device-removed
+    // data stood at a COPYTEXTUREREGION of the twin's copy (twice, the same
+    // place), the card at 100 % until the system removed the device. With
+    // no twins at all the picture broke; one-plane twins copy as whole
+    // resources (`CopyResource`).
+    static NO_STENCIL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let words = || std::env::var("VICTORY_DEPTH_TWINS").unwrap_or_default();
+    let no_stencil = *NO_STENCIL.get_or_init(|| words().split(',').any(|w| w.trim() == "nostencil"));
+    if stencil && no_stencil {
+        TWINS[1].fetch_add(1, Relaxed);
+        return None;
+    }
+    // `noarrays` (with `nostencil` or alone, comma-separated): no twins for
+    // depth textures of several slices either. On an Arc A770 the mesh draws
+    // into such a texture (256x256, six slices, 16-bit depth: shadows) page
+    // faulted the card at an address nothing of ours held, every run and
+    // whatever the program (four of them, diag, device-removed data).
+    static NO_ARRAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if desc.depth_or_array_size > 1
+        && desc.dimension != 4 // (a volume's depth is not slices)
+        && *NO_ARRAYS.get_or_init(|| words().split(',').any(|w| w.trim() == "noarrays"))
+    {
+        TWINS[1].fetch_add(1, Relaxed);
         return None;
     }
     if !(stencil || ONE_PLANE.contains(&typeless)) || desc.sample_count > 1 {
@@ -707,6 +736,14 @@ pub(crate) fn casting_support() -> (bool, bool) {
         support
     })
 }
+/// The slices of a title texture that is two-dimensional and not
+/// multisampled (1 otherwise): what a view of it all must cover.
+pub(crate) fn slices_2d(this: This) -> u32 {
+    let d = &resource(this).desc;
+    const TEXTURE_2D: u32 = 3;
+    if d.dimension == TEXTURE_2D && d.sample_count <= 1 { u32::from(d.depth_or_array_size).max(1) } else { 1 }
+}
+
 
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
@@ -1546,7 +1583,19 @@ fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "0"))
+        || !*ON.get_or_init(|| match std::env::var_os("VICTORY_ALIAS_COPY") {
+            Some(v) => v != "0",
+            // Intel Arc: the first half of the copy (the written texture
+            // into the buffer, R32_UINT for an R9G9B9E5 view) never ended:
+            // the card at 100 % until the device was removed, the same
+            // command of the same list in four runs (diag, device-removed
+            // data); with no alias copy the run went on. There they go
+            // texture to texture instead (`crate::texture::alias_direct`);
+            // off only if that is off too.
+            None => crate::texture::alias_direct()
+                || crate::texture::alias_shader()
+                || !crate::host::host().is_some_and(|h| crate::indirect::intel(&h.device)),
+        })
     {
         return None;
     }

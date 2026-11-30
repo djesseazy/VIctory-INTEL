@@ -1,12 +1,19 @@
-# VIctory on NVIDIA
+# VIctory-INTEL
+
+A fork of [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) for Intel Arc
+cards (tested on an Arc A770, 16 GB): the shader translation fixed for Intel's driver, and
+Intel XeSS (`libxess.dll`, XeSS SDK in `intel-sdk\xess`) in place of DLSS and FSR, switched in
+the F1 menu (Quality 1280x720, Balanced, Performance), with XeSS frame generation (`libxess_fg.dll`
+and `libxell.dll`, F1: XESS FRAME GENERATION). Start it with `PLAY_ARC.cmd`. The links below are the
+upstream project's.
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
 > bar of File Explorer to get there.
 >
 > 1. **The play log**, in `%LOCALAPPDATA%\victory\logs\`: the newest
->    `victory-nvidia-play-<date>-<time>-<number>.log` (from `victory.exe`) or
->    `victory-nvidia-<date>-<time>.log` (from the script launcher). The window
+>    `victory-intel-play-<date>-<time>-<number>.log` (from `victory.exe`) or
+>    `victory-intel-<date>-<time>.log` (from the script launcher). The window
 >    shows its path at the start, on the line `Log: ...`.
 > 2. **The crash log**: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and,
 >    if there is one from that run, the newest `victory-<date>-<time>-<number>.crash.log`

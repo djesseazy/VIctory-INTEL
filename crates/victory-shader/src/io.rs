@@ -475,6 +475,35 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         .iter()
         .filter_map(|(s, i)| matches!(i, Interp::Interpolated { .. }).then_some(*s))
         .collect();
+    // A VGPR write also reads the register's old value, for the lanes EXEC
+    // leaves out (`ir`). When the instruction that overwrites a first half's
+    // register reads the same EXEC value as that first half, the two run in
+    // the same lanes: the lanes that keep the old value never had the first
+    // half's either, so that read is no use of it. Taken for one, it made
+    // every such pair weigh its vertices with SV_Barycentrics, which an Arc
+    // A770 does not have: the pipeline was refused (`v_fma_mix_f32` writing
+    // over `v_interp_p1ll_f16` results, the title's packed 16-bit inputs).
+    let exec_of = |inst: &Inst| -> Vec<Value> {
+        let mut e: Vec<Value> = inst.reads.iter().filter(|r| matches!(r.0, Reg::S(126 | 127))).map(|r| r.1).collect();
+        e.sort_unstable();
+        e
+    };
+    let implicit = |_site: Site, inst: &Inst, reg: Reg, value: Value| -> bool {
+        if !matches!(reg, Reg::V(_)) || !inst.writes.iter().any(|w| w.0 == reg) {
+            return false;
+        }
+        // Only a first half's result, read under the EXEC it was made under.
+        let Some(&(b, i)) = defs.get(&value) else {
+            return false;
+        };
+        let def = &p.blocks[b].insts[i];
+        let exec = exec_of(inst);
+        if exec.is_empty() || exec != exec_of(def) || !def.name().starts_with("v_interp_p1") {
+            return false;
+        }
+        // Read as an operand too (a source, an address, a 64-bit operand's dword): a real read.
+        !operand_reads(p, inst).contains(&reg)
+    };
     let mut used: std::collections::HashSet<_> = p
         .blocks
         .iter()
@@ -486,7 +515,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 .map(move |(i, inst)| ((b, i), inst))
         })
         .filter(|(s, _)| !folded.contains(s))
-        .flat_map(|(_, inst)| inst.reads.iter().map(|r| r.1))
+        .flat_map(|(s, inst)| inst.reads.iter().filter(move |r| !implicit(s, inst, r.0, r.1)).map(|r| r.1))
         .collect();
     loop {
         let before = used.len();
@@ -506,6 +535,47 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 .iter()
                 .any(|w| used.contains(&w.1))
         {
+            // A host without SV_Barycentrics (Intel Arc): the first half is
+            // evaluated as the pair it starts, as `lower::with_first_half_pairs`
+            // does (approximate for whatever reads P0 + i P10 on its own; most
+            // such reads are a phi or a write under another EXEC that keeps the
+            // register's old value in lanes nothing reads later). Weighing the
+            // vertices instead got the whole pipeline refused by the driver.
+            if !crate::emit::host_barycentrics()
+                && std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0")
+                && let Some(pair) = io
+                    .interps
+                    .iter()
+                    .find(|(_, i)| matches!(i, Interp::Interpolated { first, .. } if first.contains(&site)))
+                    .map(|(_, i)| i.clone())
+            {
+                io.interps.push((site, pair));
+                continue;
+            }
+            // `VICTORY_INTERP_WHY=1`: which instruction reads the first half (stderr).
+            if std::env::var_os("VICTORY_INTERP_WHY").is_some() {
+                let def = &p.blocks[site.0].insts[site.1];
+                let written: Vec<Value> = def.writes.iter().map(|w| w.1).collect();
+                for blk in &p.blocks {
+                    for inst in &blk.insts {
+                        if let Some(r) = inst.reads.iter().find(|r| written.contains(&r.1)) {
+                            eprintln!(
+                                "INTERP-WHY first half {} read by {} (reg {:?}, operand {}, exec same {})",
+                                def.name(),
+                                inst.name(),
+                                r.0,
+                                operand_reads(p, inst).contains(&r.0),
+                                exec_of(inst) == exec_of(def)
+                            );
+                        }
+                    }
+                }
+                for phi in p.blocks.iter().flat_map(|b| &b.phis) {
+                    if phi.args.iter().any(|a| written.contains(a)) {
+                        eprintln!("INTERP-WHY first half {} read by a phi", def.name());
+                    }
+                }
+            }
             io.interps.push((site, Interp::Weighted { attribute }));
         }
     }
@@ -547,7 +617,12 @@ impl Pair {
                 barycentric,
                 first: self.first,
             },
-            None => Interp::Weighted { attribute },
+            None => {
+                if std::env::var_os("VICTORY_INTERP_WHY").is_some() {
+                    eprintln!("INTERP-WHY computed i/j for attribute {attribute:?}");
+                }
+                Interp::Weighted { attribute }
+            }
         }
     }
 }
@@ -689,6 +764,34 @@ mod tests {
         pack2: false,
         row2: 1,
     };
+
+    /// The title's packed 16-bit inputs: a `v_interp_p1ll_f16` /
+    /// `v_interp_p2_f16` pair, then a `v_fma_mix_f32` that writes over the
+    /// first half's register. Under the same EXEC that write is no use of
+    /// the first half: the pair stays one host interpolation (no
+    /// SV_Barycentrics, which an Arc A770 lacks). After an EXEC change the
+    /// lanes left out keep the first half's value: it is evaluated on its own.
+    #[test]
+    fn a_first_half_written_over_under_the_same_exec_is_not_read() {
+        const P1LL: [u32; 2] = [0xD742_0008, 0x0002_0000]; // v_interp_p1ll_f16 v8, v0, attr0.x
+        const P2: [u32; 2] = [0xD75A_000F, 0x0422_0200]; // v_interp_p2_f16 v15, v1, attr0.x, v8
+        const MIX: [u32; 2] = [0xCC20_0008, 0x9C4A_1F10]; // v_fma_mix_f32 v8, v16, v15, -v18
+        const EXEC_FROM_S0: u32 = 0xBEFE_0300; // s_mov_b32 exec_lo, s0
+        let input = PsInput {
+            fp16: true,
+            ..TEXCOORD
+        };
+        let weighted = |words: &[u32]| {
+            let p = program(words);
+            let io = raise(&p, &pixel(vec![input], 2)).unwrap();
+            assert!(io.interps.iter().any(|(_, i)| matches!(i, Interp::Interpolated { .. })));
+            io.interps.iter().any(|(_, i)| matches!(i, Interp::Weighted { .. }))
+        };
+        let same = [P1LL[0], P1LL[1], P2[0], P2[1], MIX[0], MIX[1], S_ENDPGM];
+        assert!(!weighted(&same));
+        let changed = [P1LL[0], P1LL[1], P2[0], P2[1], EXEC_FROM_S0, MIX[0], MIX[1], S_ENDPGM];
+        assert!(weighted(&changed));
+    }
 
     #[test]
     fn interpolation_pairs_and_color_exports() {

@@ -205,10 +205,10 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     }
     // SAFETY: an upscaler description, by its type.
     let asked = unsafe { desc.cast::<CreateUpscale>().read() };
-    // With DLSS taking the upscalings, the title's own context only has to
+    // With DLSS or XeSS taking the upscalings, the title's own context only has to
     // exist (for its queries and our bookkeeping): it is made at a size its
     // shipping tables accept, and DLSS gets the sizes the title asked for.
-    let shipping = streamline::upscaling().then(|| shipping_sizes(asked.max_render, asked.max_output)).flatten();
+    let shipping = (streamline::upscaling() || victory_gpu::xess::enabled()).then(|| shipping_sizes(asked.max_render, asked.max_output)).flatten();
     let clamped = shipping.is_some();
     let code = if let Some((render, output)) = shipping {
         let mut fitted = asked;
@@ -234,7 +234,7 @@ extern "C" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header, mem
     if code != OK || context.is_null() {
         // Frame generation without DLSS leaves the upscaling to the title's
         // own FidelityFX, which is made for the Series S sizes only.
-        if code != OK && !streamline::upscaling() {
+        if code != OK && !streamline::upscaling() && !victory_gpu::xess::enabled() {
             tracing::error!(
                 code,
                 max_render = ?asked.max_render,
@@ -313,6 +313,10 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let d = unsafe { desc.cast::<DispatchUpscale>().read() };
     first_dispatch(&d, &created);
     let up = upscale(&d, &created, handle);
+    // Intel XeSS first (`VICTORY_XESS=1`): it does the upscaling, the title's own must not run.
+    if victory_gpu::xess::upscale(&up) {
+        return OK;
+    }
     match streamline::upscale(&up) {
         Taken::Dlss => OK,
         Taken::Noted => own(),

@@ -610,6 +610,33 @@ fn scissor_test() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_SCISSOR_TEST").as_deref() == Ok("full"))
 }
 
+/// Whether mesh draws into a depth texture of several slices are issued
+/// (`VICTORY_MESH_INTO_SLICES`: `1` yes, `0` no; unset, not on an Intel
+/// card). On an Arc A770 the title's shadow meshes into a 256x256 depth
+/// texture of six slices (16-bit, a point light's cube) page faulted the
+/// card at addresses nothing of ours held, whatever the program (seven of
+/// them), with or without the texture's colour twin and with a view of
+/// every slice: the device went in two to four minutes, every run. Without
+/// them the light casts no shadow from those draws.
+fn mesh_into_slices() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_MESH_INTO_SLICES").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => !crate::host::host().is_some_and(|h| crate::indirect::intel(&h.device)),
+    })
+}
+
+/// Whether `depth` (a title texture) has a host copy of several slices.
+fn sliced(depth: usize) -> bool {
+    depth != 0
+        && crate::resource::host_resource(depth as This).is_some_and(|r| {
+            // SAFETY: a live resource.
+            let d = unsafe { r.GetDesc() };
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize > 1
+        })
+}
+
 /// An experiment on mesh draws (`VICTORY_MESH_TEST`): 1 for `skip` (none
 /// is issued), 2 for `scissor` (each runs its shaders but rasterises one
 /// pixel), 0 otherwise. It tells a card hung by a mesh shader from one hung
@@ -4349,6 +4376,7 @@ impl State {
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
+            && (mesh_into_slices() || !sliced(self.depth))
             && self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -5209,6 +5237,10 @@ impl State {
             why("no host signature");
             return false;
         };
+        if kind == MESH && !mesh_into_slices() && sliced(self.depth) {
+            why("mesh draws into a depth texture of several slices are left out on Intel (VICTORY_MESH_INTO_SLICES)");
+            return false;
+        }
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;

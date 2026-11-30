@@ -412,6 +412,10 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// [`exit_drain`]: the LDS dword counting the group's threads that have finished, and
+    /// the block every exit goes through (made when first asked for).
+    drain: Option<u32>,
+    drain_exit: Option<usize>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1326,6 +1330,89 @@ pub(super) fn with_pair_meetings<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Whether the two host waves of a console wave meet on their own, by the LDS counter of
+/// [Lower::meet], in groups of one console wave too (`VICTORY_PAIR_MEET`, on unless `0`),
+/// on a host whose waves may be under 32 lanes (Intel Arc). There a host wave that has left
+/// the program (an early-out its half took, the other did not) is still waited for at a group
+/// barrier, and the group never goes on: the card at 99 % until the title is closed (the
+/// tile lighting programs, groups of 64, after 2 to 25 minutes, live breadcrumbs). On NVIDIA
+/// a wave that has left counts as arrived. A meeting waits for a partner that has gone at
+/// most [`MEETING_POLLS`] polls. Off unless `VICTORY_PAIR_MEET=1`: 4 of 6 tile programs
+/// could not meet that way and fell to the approximate form (tiles of a face drawn from the
+/// wrong place); the barriers stay, made safe by [`exit_drain`].
+pub(super) fn meet_on_own() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_min_wave() < 32 && *ON.get_or_init(|| std::env::var_os("VICTORY_PAIR_MEET").is_some_and(|v| v == "1"))
+}
+
+/// Whether a compute program with group barriers ends through a drain ([`Lower::exit_term`]) on
+/// a host whose waves may be under 32 lanes (Intel Arc; `VICTORY_EXIT_DRAIN`, on unless `0`).
+/// There a wave that has left the program is still waited for at a group barrier, and the group
+/// never goes on (the tile lighting programs, half of a console wave finding its tile done
+/// early: the card at 99 % until the title was closed). On NVIDIA a wave that has left counts
+/// as arrived. Here a finished thread keeps meeting the barriers of those still working.
+pub(super) fn exit_drain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_min_wave() < 32
+        && (FORCE_DRAIN.get() || *ON.get_or_init(|| std::env::var_os("VICTORY_EXIT_DRAIN").is_none_or(|v| v != "0")))
+}
+
+thread_local! {
+    /// [`with_barriers_drained`]: no meetings of its own for a group of one console wave, and
+    /// the exit drain on.
+    static NO_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORCE_DRAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The program being translated is one that takes the approximate forms rather than the
+    /// drained barriers ([`with_shader_name`]).
+    static PREFER_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Translates with group barriers and the exit drain rather than meetings: exact, for a
+/// program whose halves could not meet on their own ([`meet_on_own`]), instead of each half on
+/// its own (approximate: wrong tiles on faces, stray triangles).
+pub(super) fn with_barriers_drained<R>(f: impl FnOnce() -> R) -> R {
+    let (a, b) = (NO_PAIRS.replace(true), FORCE_DRAIN.replace(true));
+    let r = f();
+    NO_PAIRS.set(a);
+    FORCE_DRAIN.set(b);
+    r
+}
+
+/// Whether the program being translated keeps the approximate forms ([`with_shader_name`]).
+pub(super) fn prefer_local() -> bool {
+    PREFER_LOCAL.get()
+}
+
+/// Translates the program the host names `name` (the first 16 hex digits of the BLAKE3 of its
+/// container): those in `VICTORY_APPROX_SHADERS` (comma-separated; unset, the tile lighting
+/// program be6ce5d849d51127, whose drained barriers cost 2 to 4.5 s a dispatch on an Arc A770)
+/// keep the approximate forms.
+pub fn with_shader_name<R>(name: &str, f: impl FnOnce() -> R) -> R {
+    let listed = match std::env::var("VICTORY_APPROX_SHADERS") {
+        Ok(list) => list.split(',').any(|h| h.trim() == name),
+        Err(_) => name == "be6ce5d849d51127",
+    };
+    // (`VICTORY_DRAINED_SHADERS`: programs drained whatever `VICTORY_DRAINED_FORMS` says.)
+    let drained = std::env::var("VICTORY_DRAINED_SHADERS").is_ok_and(|list| list.split(',').any(|h| h.trim() == name));
+    let was = PREFER_LOCAL.replace(listed);
+    let was_drained = DRAINED_HERE.replace(drained);
+    let r = f();
+    PREFER_LOCAL.set(was);
+    DRAINED_HERE.set(was_drained);
+    r
+}
+
+thread_local! {
+    /// The program being translated is in `VICTORY_DRAINED_SHADERS` ([`with_shader_name`]).
+    static DRAINED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// A mask's halves may meet where the mask is used rather than where it was made
+    /// ([Lower::exchange_halves]): set by the one caller that keeps that result to itself.
+    static LATE_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Polls of a meeting's counter before a host wave goes on without its partner
 /// ([`Lower::meet`]): a partner that never comes (lanes cut out of a loop at
 /// [`LOOP_LIMIT`]) costs wrong values, not a hung card. A poll is a few hundred
@@ -1439,11 +1526,50 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tells the translator the narrowest wave the host may run a program in
+/// (`WaveLaneCountMin`; 0, unknown: taken as 32).
+pub fn set_host_min_wave(lanes: u32) {
+    HOST_MIN_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The narrowest host wave (32 when not told).
+pub(super) fn host_min_wave() -> u32 {
+    match HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => 32,
+        n => n,
+    }
+}
+
+/// Whether compute programs are pinned to waves of 32 on a host whose waves
+/// may be narrower (`VICTORY_WAVE_PIN`, on unless `0`).
+fn wave_pin() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_PIN").is_none_or(|v| v != "0"))
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start,
+/// what it writes for the console's own hardware, and whether it lacks
+/// barycentrics.
+pub fn host_settings() -> [u32; 6] {
+    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna(), u32::from(!host_barycentrics()), if wave_pin() { host_min_wave() } else { 32 }]
+}
+
+static HOST_NO_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host has `SV_Barycentrics` (D3D12
+/// options 3). An Intel Arc A770 has not: every pixel program that weighed
+/// its vertices with them was refused by the driver (`E_INVALIDARG`), 73 of
+/// 1,013 pixel programs of the title, characters' materials among them.
+pub fn set_host_barycentrics(on: bool) {
+    HOST_NO_BARYCENTRICS.store(!on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host has `SV_Barycentrics` ([set_host_barycentrics]; yes until told).
+pub(crate) fn host_barycentrics() -> bool {
+    !HOST_NO_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1750,6 +1876,7 @@ impl<'a> Lower<'a> {
         let mut ticket: Option<u32> = None;
         // its host waves meet per console wave (`with_pair_meetings`): the first counter's dword
         let mut pairs: Option<u32> = None;
+        let mut drain: Option<u32> = None;
         let mut pair_waves = 0;
         // (and only around the LDS accesses whose order counts)
         let lds_order = {
@@ -1894,7 +2021,10 @@ impl<'a> Lower<'a> {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
-                if PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some()) {
+                if (PAIR_MEETINGS.get() && group > 64 || meet_on_own() && !NO_PAIRS.get() && group >= 64)
+                    && group % 64 == 0
+                    && (split_lds || exchange.is_some())
+                {
                     // a counter per console wave, then two exchange buffers of four dwords each
                     pairs = Some(s.lds_dwords);
                     pair_waves = group / 64;
@@ -1907,6 +2037,25 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            }
+            // A host that may run a program in waves under 32 lanes (Intel Arc: 8 to 32,
+            // its compiler's choice): every compute program gets waves of 32, as on
+            // NVIDIA, where the title's programs run as translated. In narrower waves the
+            // console's lanes that share LDS without barriers (they run in step on the
+            // console) read what others had not written yet: wrong 8x8 tiles over the
+            // skin, every frame (`VICTORY_WAVE_PIN=0`: the driver's choice, as before).
+            if s.wave_size.is_none() && host_min_wave() < 32 && host_max_wave() >= 32 && wave_pin() {
+                s.wave_size = Some(32);
+            }
+            // A program with group barriers on such a host: every exit goes through the drain
+            // ([`exit_drain`]).
+            let barriers = split_lds
+                || exchange.is_some()
+                || ticket.is_some()
+                || p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name() == "s_barrier"));
+            if barriers && pairs.is_none() && exit_drain() && group > 1 {
+                drain = Some(s.lds_dwords);
+                s.lds_dwords += 1;
             }
         }
         // The title's barriers a thread of the group may never reach, which
@@ -2116,6 +2265,8 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            drain,
+            drain_exit: None,
         }
     }
 
@@ -2726,6 +2877,21 @@ impl<'a> Lower<'a> {
         if self.pairs.is_some() && self.s.lds_dwords > HOST_LDS_DWORDS {
             return Err(unsupported(0, "LDS for the console waves' meetings past the host's 32 KiB"));
         }
+        if let Some(slot) = self.drain {
+            if self.s.lds_dwords > HOST_LDS_DWORDS {
+                return Err(unsupported(0, "LDS for the exit drain past the host's 32 KiB"));
+            }
+            // (the count of finished threads starts at 0 for the group, before any thread can
+            // finish: every thread writes it, then the group meets)
+            let e = self.s.entry;
+            let lds = self.s.lds();
+            let at = self.s.m.i32(slot);
+            let ptr = self.s.m.element(e, lds, at);
+            let zero = self.s.m.i32(0);
+            self.s.m.store(e, ptr, zero);
+            let (mode, void) = (self.s.m.i32(1 | 8), self.s.t.void);
+            self.s.op(e, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
         if counted {
             // Before anything else, so that wave counts, reads of the first
             // lane and stores know only the lanes that run.
@@ -2747,7 +2913,8 @@ impl<'a> Lower<'a> {
             let runs = self.s.m.bin(original, Bin::Or, all, inside);
             let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
             self.s.m.terminate(original, Term::CondBr(runs, body, done));
-            self.s.m.terminate(done, Term::Ret);
+            let out = self.exit_term();
+            self.s.m.terminate(done, out);
             self.s.entry = body;
         }
         self.find_coherent();
@@ -3143,6 +3310,16 @@ impl<'a> Lower<'a> {
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
+        if std::env::var_os("VICTORY_INTERP_WHY").is_some() {
+            eprintln!("INTERP-WHY SV_Barycentrics {kind:?} {index}");
+        }
+        // A host without SV_Barycentrics (Intel Arc): the middle of the
+        // triangle, 1/3 each, instead of a pipeline the driver refuses.
+        // Mostly an i or j register carried through a phi it is never read
+        // from after; where it is read, the three vertices weigh the same.
+        if !host_barycentrics() && index <= 1 && std::env::var_os("VICTORY_BARY_THIRD").is_none_or(|v| v != "0") {
+            return Val::I32(self.s.m.i32((1f32 / 3f32).to_bits()));
+        }
         let Some(mode) = interp_mode(kind) else {
             return Val::Missing("pull-model barycentrics");
         };
@@ -3946,7 +4123,15 @@ impl<'a> Lower<'a> {
                         need(b.unwrap_or(0));
                         return Err(DIVERGENT_MASK_EXCHANGE);
                     }
-                    xy = self.exchange_halves(at, xy.0)?;
+                    let late = self.pairs.is_some() && at != self.cur;
+                    let was = LATE_EXCHANGE.replace(late);
+                    let exchanged = self.exchange_halves(at, xy.0);
+                    LATE_EXCHANGE.set(was);
+                    xy = exchanged?;
+                    if late {
+                        // (exchanged where it is used: not for uses elsewhere)
+                        return Ok(if high { xy.1 } else { xy.0 });
+                    }
                 }
                 self.ballots.insert(lo, xy);
                 xy
@@ -4789,8 +4974,15 @@ impl<'a> Lower<'a> {
             return Ok((lo, hi));
         }
         if self.pairs.is_some() {
-            if at != self.cur {
-                // (the meeting would split a block lowered already)
+            // (the meeting would split a block lowered already: where the code being lowered
+            // is a block every lane runs, the halves meet there instead, on the value they
+            // made then: groups of one console wave meeting on their own, [meet_on_own])
+            if at != self.cur
+                && !(LATE_EXCHANGE.get()
+                    && meet_on_own()
+                    && std::env::var_os("VICTORY_LATE_EXCHANGE").is_some_and(|v| v == "1")
+                    && self.all_lanes(self.cur_ir))
+            {
                 return Err("a lane mask exchanged after its block, in a group of several console waves");
             }
             return Ok(self.exchange_pairs(&[mine])[0]);
@@ -6166,6 +6358,19 @@ impl<'a> Lower<'a> {
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
+            // A group of one console wave whose halves meet on their own ([meet_on_own]): the
+            // title's barrier only ever waited for the two halves; they meet, with the fences it had.
+            Fields::Sopp { .. }
+                if name == "s_barrier"
+                    && self.pairs.is_some()
+                    && self.s.threads.is_some_and(|t| t.iter().product::<u32>() == 64) =>
+            {
+                let void = self.s.t.void;
+                let fence = self.s.m.i32(if self.writes_uavs { 2 | 8 } else { 8 });
+                self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+                self.meet();
+                Ok(())
+            }
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
@@ -13397,7 +13602,7 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
-                Term::Ret
+                self.exit_term()
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
@@ -13456,6 +13661,55 @@ impl<'a> Lower<'a> {
         over
     }
 
+    /// How the program ends where it ends: a return, or with [`exit_drain`] a branch to the
+    /// block where the thread counts itself finished and keeps meeting the group's barriers
+    /// until every thread of the group has: each wave still working finds the finished ones at
+    /// each of its barriers, and they all leave after the same one.
+    fn exit_term(&mut self) -> Term {
+        let Some(slot) = self.drain else {
+            return Term::Ret;
+        };
+        if let Some(d) = self.drain_exit {
+            return Term::Br(d);
+        }
+        let total = self.s.threads.map_or(1, |t| t.iter().product::<u32>());
+        let (d, wait, out) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        let lds = self.s.lds();
+        // A host wave whose half of the console wave has finished gives no lanes from now on
+        // at each mask exchange of the other half (as the console's lanes that are off): its
+        // dword says 0, written before its first barrier here, which the other half's next
+        // exchange meets. Left as it was, the other half read its last mask: lanes that had
+        // gone, counted into the tile list's slots (tiles drawn from the wrong place).
+        if let Some((xslot, false, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ()))
+            && self.pairs.is_none()
+            && !self.local
+        {
+            let pair = self.exchange_pair(xslot);
+            let cl = self.console_lane();
+            let five = self.s.m.i32(5);
+            let half = self.s.m.bin(d, Bin::LShr, cl, five);
+            let index = self.s.m.bin(d, Bin::Add, pair, half);
+            let ptr = self.s.m.element(d, lds, index);
+            let zero = self.s.m.i32(0);
+            self.s.m.store(d, ptr, zero);
+        }
+        let at = self.s.m.i32(slot);
+        let ptr = self.s.m.element(d, lds, at);
+        let one = self.s.m.i32(1);
+        self.s.m.atomic(d, Rmw::Add, ptr, one);
+        self.s.m.terminate(d, Term::Br(wait));
+        let (mode, void) = (self.s.m.i32(1 | 8), self.s.t.void);
+        self.s.op(wait, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let ptr = self.s.m.element(wait, lds, at);
+        let now = self.s.m.load(wait, ptr);
+        let all = self.s.m.i32(total);
+        let done = self.s.m.cmp(wait, pred::IUGE, now, all);
+        self.s.m.terminate(wait, Term::CondBr(done, out, wait));
+        self.s.m.terminate(out, Term::Ret);
+        self.drain_exit = Some(d);
+        Term::Br(d)
+    }
+
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
     fn abort_block(&mut self) -> usize {
         if let Some(a) = self.abort {
@@ -13467,7 +13721,8 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
-        self.s.m.terminate(a, Term::Ret);
+        let out = self.exit_term();
+        self.s.m.terminate(a, out);
         self.abort = Some(a);
         a
     }
@@ -14314,4 +14569,40 @@ mod tests {
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
     }
+}
+
+/// Whether a program whose halves cannot meet on their own ([`meet_on_own`]) is translated again
+/// with group barriers and the exit drain before the approximate forms (`VICTORY_DRAINED_FORMS`,
+/// on unless `0`). Exact (the water's black patches went), but on an Arc A770 the frames grew
+/// from about 100 ms to several hundred after a few minutes of play: with it off the session
+/// held 8 to 10 frames a second for ten minutes, at up to 7,500 draws a frame.
+///
+/// `VICTORY_DRAINED_FORMS=dropped`: only for the programs that do not translate at all
+/// otherwise ([`drained_dropped`]: their dispatches were dropped, the water's among them),
+/// and for those named in `VICTORY_DRAINED_SHADERS` (comma-separated, [`with_shader_name`]'s
+/// names); every other program keeps its approximate form and its speed.
+pub(super) fn drained_forms() -> bool {
+    drained_mode() == Drained::All || DRAINED_HERE.get()
+}
+
+/// Whether a program that does not translate otherwise ("a lane mask exchanged after its
+/// block") is translated again drained ([`drained_forms`]): on unless `VICTORY_DRAINED_FORMS=0`.
+pub(super) fn drained_dropped() -> bool {
+    drained_mode() != Drained::Off || DRAINED_HERE.get()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drained {
+    Off,
+    Dropped,
+    All,
+}
+
+fn drained_mode() -> Drained {
+    static MODE: std::sync::OnceLock<Drained> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DRAINED_FORMS").as_deref().map(str::trim) {
+        Ok("0") => Drained::Off,
+        Ok("dropped") => Drained::Dropped,
+        _ => Drained::All,
+    })
 }

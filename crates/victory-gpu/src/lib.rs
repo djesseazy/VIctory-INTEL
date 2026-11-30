@@ -90,6 +90,9 @@ mod tiles;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
+/// Intel XeSS Super Resolution in place of the title's FidelityFX upscaling (`VICTORY_XESS=1`).
+#[cfg(windows)]
+pub mod xess;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
@@ -109,6 +112,7 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+pub use host::STACK_DUMP;
 /// Reserves the address space for memory shaders read by address; call it
 /// first thing, before the process's other allocations can fill [4 GiB, 2^37).
 #[cfg(windows)]

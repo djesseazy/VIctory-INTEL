@@ -192,6 +192,7 @@ macro_rules! once {
 }
 
 pub(crate) mod fsr;
+pub mod xefg;
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
 
@@ -864,7 +865,7 @@ fn load(path: &Path) -> Result<Sl, String> {
 /// Whether the title's FidelityFX calls are to be served (DLSS or frame
 /// generation is on): `victory_hle` then puts its own in front of them.
 pub fn serving() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
+    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting() || crate::xess::enabled()
 }
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
@@ -1157,6 +1158,13 @@ fn validate(up: &Upscale) -> Result<(), &'static str> {
         }
     }
     Ok(())
+}
+
+/// XeSS Super Resolution's upscaling `up`, recorded into `host`: its inputs
+/// noted for XeSS-FG's present.
+pub(crate) fn note_upscale(host: &crate::host::HostList, up: &Upscale) {
+    let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
+    note(host, up, id);
 }
 
 /// Frame generation: what the present after this list's submission tags,
@@ -1943,7 +1951,8 @@ fn framegen_wanted() -> u32 {
 }
 
 /// Whether frame generation can be switched and changed while the title runs: it was planned
-/// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
+/// at the start, so our swap chain is Streamline's proxy (the F1 menu asked; not on Intel, kept for upstream).
+#[allow(dead_code)]
 pub(crate) fn framegen_live() -> bool {
     FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) || fsr::live_swap_chain()
 }
@@ -1952,6 +1961,8 @@ pub(crate) fn framegen_live() -> bool {
 pub(crate) fn framegen_kind() -> Option<&'static str> {
     if FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) {
         Some("DLSS")
+    } else if xefg::live() {
+        Some("XeSS-FG")
     } else if fsr::live_swap_chain() {
         Some("FSR 3")
     } else {
@@ -1968,7 +1979,7 @@ pub(crate) fn set_framegen(times: u32) {
 
 /// For the frame-rate texts: frames shown for each one rendered (1 without frame generation).
 pub(crate) fn shown_per_frame() -> u32 {
-    fsr::shown_per_frame().unwrap_or_else(|| FG_PER.load(Relaxed).max(1))
+    xefg::shown_per_frame().or_else(fsr::shown_per_frame).unwrap_or_else(|| FG_PER.load(Relaxed).max(1))
 }
 
 /// After our swap chain's Present: the frame's last marker, the next
@@ -2282,6 +2293,7 @@ fn texture(
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    xefg::line();
     if let Some((on, off, failed, hudless)) = fsr::line_counts() {
         tracing::info!(
             "FSR 3 frame generation: {on} presents with it on ({hudless} with the colour without the interface), {off} off, {failed} prepare dispatches failed"

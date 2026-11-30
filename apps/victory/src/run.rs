@@ -130,7 +130,19 @@ pub fn run(
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.
-    let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
+    let mut fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
+    // XeSS balanced or performance (F1, `VICTORY_XESS`): the title's FidelityFX path at
+    // that scale, whose upscalings XeSS takes; quality keeps the title's own 2/3.
+    if !asked.any()
+        && let Some(mode) = std::env::var("VICTORY_XESS")
+            .ok()
+            .filter(|v| matches!(v.trim(), "balanced" | "performance"))
+            .and_then(|v| victory_hle::streamline::Mode::from_name(&v))
+    {
+        fsr_path = true;
+        asked.mode = mode;
+        println!("upscaling      XeSS {}: the scene at {} of the output", mode.name(), mode.scale());
+    }
     // (FSR 3 frame generation reads the upscaling's inputs as DLSS Frame
     // Generation does: the title renders through its FidelityFX path too.)
     let upscaler = (available.dlss || available.framegen || available.fsr_framegen || fsr_path).then_some(asked.mode);
@@ -360,6 +372,9 @@ pub fn run(
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
+    // In every build: on a slow host the title's watchdogs end it otherwise.
+    #[cfg(windows)]
+    poke(image.base(), image.info().size_of_image as usize);
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -387,11 +402,13 @@ pub fn run(
 #[cfg(all(windows, feature = "diagnostics"))]
 fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) {
     victory_loader::dump_stacks_on_schedule();
+    // The hang watchdog says where every thread is when the submitting
+    // thread stands still with the card idle.
+    let _ = victory_hle::STACK_DUMP.set(victory_loader::dump_stacks);
     victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     timers(image.base(), image.info().size_of_image as usize);
-    poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
     let size = image.info().size_of_image as usize;
@@ -483,8 +500,8 @@ fn timers(base: usize, size: usize) {
 /// each title+rva twice a second. A title that ends itself when its main
 /// loop has not ticked for a while (the game: 30 s) runs on
 /// through slower frames with its tick flag poked. The address must be
-/// writable title data.
-#[cfg(all(windows, feature = "diagnostics"))]
+/// writable title data. In every build (was diagnostics only).
+#[cfg(windows)]
 fn poke(base: usize, size: usize) {
     let Ok(list) = std::env::var("VICTORY_POKE") else {
         return;

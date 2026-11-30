@@ -76,6 +76,12 @@ fn build() -> [u8; 32] {
             "VICTORY_FIRST_HALF",
             "VICTORY_STRICT_JOINS",
             "VICTORY_MESH_OUTPUT_STRICT",
+            "VICTORY_PAIR_MEET",
+            "VICTORY_EXIT_DRAIN",
+            "VICTORY_LATE_EXCHANGE",
+            "VICTORY_APPROX_SHADERS",
+            "VICTORY_DRAINED_FORMS",
+            // (`VICTORY_DRAINED_SHADERS` is in the key of the programs it names only: [`host_shader`].)
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
             "VICTORY_THREAD_TICKET",
@@ -132,8 +138,16 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    // A program named in `VICTORY_DRAINED_SHADERS` (the first 16 hex digits of the BLAKE3 of its
+    // container, as the pipelines name it) is translated drained: its entry has a key of its
+    // own, so that changing the list translates again only the programs it adds or takes out.
+    let drained = std::env::var("VICTORY_DRAINED_SHADERS").is_ok_and(|list| {
+        let name = blake3::hash(container).to_hex();
+        list.split(',').any(|h| h.trim() == &name[..16])
+    });
+    let key = if drained { *blake3::hash(&[&build()[..], b"VICTORY_DRAINED_SHADERS"].concat()).as_bytes() } else { build() };
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => cached(cache, &key, container, translate),
         None => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.

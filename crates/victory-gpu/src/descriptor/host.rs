@@ -1607,7 +1607,36 @@ fn raw_view_range(
     if let Some(cut) = cut {
         counts[cut as usize].fetch_add(1, Ordering::Relaxed);
     }
-    range
+    // Intel Arc: no buffer view past the 2^27 elements D3D12 allows
+    // (`D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP`). The title names raw
+    // views of 172 and 730 MB of its memory in its shadow mesh programs; the
+    // card page faulted in their draws at addresses nothing of ours held,
+    // every run. Elements past the cap read zeros (`VICTORY_VIEW_CAP=0`: off).
+    range.map(|mut r| {
+        if view_cap() && r.elements > MOST_ELEMENTS {
+            r.elements = MOST_ELEMENTS;
+            counts[Cut::Length as usize].fetch_add(1, Ordering::Relaxed);
+            VIEWS_CAPPED.fetch_add(1, Ordering::Relaxed);
+        }
+        r
+    })
+}
+
+/// The most elements a buffer view may name on the host (D3D12: 2^27).
+const MOST_ELEMENTS: u32 = 1 << 27;
+
+/// Buffer views cut to [`MOST_ELEMENTS`], since the start.
+pub(crate) static VIEWS_CAPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether buffer views are cut to [`MOST_ELEMENTS`]: `VICTORY_VIEW_CAP`
+/// (`1` yes, `0` no); unset, on an Intel card only.
+fn view_cap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_VIEW_CAP").as_deref() {
+        Ok("0") => false,
+        Ok(_) => true,
+        Err(_) => host().is_some_and(|h| crate::indirect::intel(&h.device)),
+    })
 }
 
 /// Buffer views left null because the host would refuse them
@@ -4596,6 +4625,7 @@ fn buffer_srv(
         }
         buffer.FirstElement += offset / element;
     }
+    buffer.NumElements = capped(buffer.NumElements);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     let width = shadow.width();
@@ -4717,6 +4747,7 @@ fn buffer_uav(
         buffer.FirstElement += offset / element;
     }
     buffer.CounterOffsetInBytes = 0;
+    buffer.NumElements = capped(buffer.NumElements);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
     if window.is_some() {
@@ -7103,5 +7134,16 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+}
+
+/// `count` elements of a buffer view, cut to [`MOST_ELEMENTS`] where
+/// [`view_cap`] is on.
+fn capped(count: u32) -> u32 {
+    if view_cap() && count > MOST_ELEMENTS {
+        VIEWS_CAPPED.fetch_add(1, Ordering::Relaxed);
+        MOST_ELEMENTS
+    } else {
+        count
     }
 }

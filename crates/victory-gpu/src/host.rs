@@ -865,14 +865,104 @@ pub(crate) fn host_made() -> Option<&'static Host> {
 }
 
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::warn!(error = %format_args!("{e:#}"), "no host D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    let host = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::warn!(error = %format_args!("{e:#}"), "no host D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref();
+    if let Some(host) = host {
+        hang_watchdog(host);
+    }
+    host
+}
+
+/// `VICTORY_HANG_REMOVE_S=<seconds>` (off without it): when submissions are
+/// out and the host fence has not moved for that long, the device is removed
+/// on purpose (`ID3D12Device5::RemoveDevice`), so that the device-removed
+/// report runs and, in a diagnostics build with `VICTORY_D3D12_DRED`, names
+/// the list and command the card stood in.
+///
+/// On an Arc A770 a submission ran for over 10 minutes with the card's 3D
+/// engine at 100 % and was never reset: the driver preempts the work, so
+/// Windows does not count it as hung, and the title froze for good with no
+/// report.
+/// Prints every thread's stack (set by the executable: the loader's
+/// `dump_stacks`), for [`hang_watchdog`].
+pub static STACK_DUMP: OnceLock<fn()> = OnceLock::new();
+
+fn hang_watchdog(host: &'static Host) {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let Some(secs) = std::env::var("VICTORY_HANG_REMOVE_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&s| s > 0)
+        else {
+            return;
+        };
+        tracing::info!(secs, "the device is removed when the card makes no progress for this long (VICTORY_HANG_REMOVE_S)");
+        let _ = std::thread::Builder::new().name("victory hang watchdog".into()).spawn(move || {
+            let limit = std::time::Duration::from_secs(secs);
+            let (mut done_before, mut since, mut sent) = (0u64, std::time::Instant::now(), 0u64);
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                // SAFETY: a plain query of a live fence.
+                let done = unsafe { host.fence.GetCompletedValue() };
+                if done == u64::MAX {
+                    return;
+                }
+                // For the log only: the submitting thread holds this through a hang (it
+                // waits in it for the card), so what was sent cannot decide.
+                if let Ok(s) = host.submitted.try_lock() {
+                    sent = *s;
+                }
+                // The fence alone decides: once it has moved at all, a title draws every
+                // frame, and a fence that stands still that long is a card that does not
+                // finish what it was given.
+                if done != done_before || done == 0 {
+                    (done_before, since) = (done, std::time::Instant::now());
+                    continue;
+                }
+                if since.elapsed() >= limit {
+                    // With submissions sent ahead the submitting thread does not wait for
+                    // the card itself (the relay does): say where every thread is and
+                    // what the fence stands at, once, and keep the device, so that the
+                    // system's own reset (TdrDelay) brings the device-removed data a
+                    // forced removal does not have (its breadcrumbs were empty).
+                    if SUBMITTING[0].load(Ordering::Relaxed) != 2 {
+                        #[cfg(feature = "diagnostics")]
+                        tracing::error!("where the card stands (live breadcrumbs):{}", stuck_report());
+                        tracing::error!(
+                            secs,
+                            sent,
+                            done,
+                            "the fence has not moved for this long (sent {sent}, done {done}: {}); the stacks of every thread follow (VICTORY_HANG_REMOVE_S); the device is kept for the system's reset\n{}",
+                            if sent > done { "the card has not finished what it was given" } else { "nothing is out" },
+                            removal_context()
+                        );
+                        if let Some(dump) = STACK_DUMP.get() {
+                            dump();
+                        }
+                        since = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+                        continue;
+                    }
+                    tracing::error!(
+                        secs,
+                        sent,
+                        done,
+                        "the card made no progress for this long with submissions out: removing the device on purpose (VICTORY_HANG_REMOVE_S)"
+                    );
+                    if let Ok(device5) = host.device.cast::<ID3D12Device5>() {
+                        // SAFETY: a plain call on a live device; what follows is the
+                        // runtime's usual device-removed path.
+                        unsafe { device5.RemoveDevice() };
+                    }
+                    return;
+                }
+            }
+        });
+    });
 }
 
 fn create() -> anyhow::Result<Host> {
@@ -992,10 +1082,20 @@ fn create() -> anyhow::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            victory_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // SV_Barycentrics (options 3): an Intel Arc A770 has none, and refused every pipeline
+        // whose pixel program weighed its vertices with them.
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let barycentrics = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok()
+            && o3.BarycentricsSupported.as_bool();
+        tracing::info!(barycentrics, "host barycentrics");
+        victory_shader::emit::set_host_barycentrics(barycentrics);
         // Every translated shader is SM 6.6: below it each pipeline is refused (E_INVALIDARG),
         // and the title falls over within seconds (Windows 10's own D3D12, 2026-11-27).
         match crate::streamline::device_shader_model(&device) {
@@ -1364,6 +1464,9 @@ pub(crate) struct HostList {
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
     notes: std::sync::Arc<Mutex<Vec<Note>>>,
+    /// The number in the list's name (u32::MAX: none), its slot in [crumbs].
+    #[cfg(feature = "diagnostics")]
+    crumb: u32,
     /// With `VICTORY_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
@@ -1990,6 +2093,87 @@ static LIST_NOTES: Mutex<
         ),
     >,
 > = Mutex::new(std::collections::BTreeMap::new());
+
+/// Slots of [`crumbs`]: one per list, by the number in its name.
+#[cfg(feature = "diagnostics")]
+const CRUMB_SLOTS: u32 = 1 << 16;
+
+/// A read-back buffer the lists write into from the card while device-removed
+/// data is on: in a list's slot, one past the index of the noted command the
+/// card has begun, and `u32::MAX` once it has run the whole list. Read while
+/// the card is stuck ([`stuck_report`]): on an Arc A770 the card ran a hung
+/// list for over 10 minutes without the system resetting it, so no
+/// device-removed data ever came.
+#[cfg(feature = "diagnostics")]
+fn crumbs() -> Option<&'static (ID3D12Resource, usize)> {
+    static CRUMBS: OnceLock<Option<(ID3D12Resource, usize)>> = OnceLock::new();
+    CRUMBS
+        .get_or_init(|| {
+            if !dred_on() {
+                return None;
+            }
+            let host = host()?;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 4 * u64::from(CRUMB_SLOTS),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain resource creation and a map of a read-back buffer.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+                    .ok()?;
+                let buffer = buffer?;
+                let mut data = std::ptr::null_mut();
+                buffer.Map(0, None, Some(&mut data)).ok()?;
+                std::ptr::write_bytes(data.cast::<u8>(), 0xff, 4 * CRUMB_SLOTS as usize);
+                Some((buffer, data as usize))
+            }
+        })
+        .as_ref()
+}
+
+/// The lists the card has begun and not finished, as [`crumbs`] has them, with
+/// the noted command each stands at and the ones before it.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn stuck_report() -> String {
+    use std::fmt::Write;
+    let Some((_, data)) = crumbs() else {
+        return "no live breadcrumbs (VICTORY_D3D12_DRED off)".into();
+    };
+    let all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut text = String::new();
+    for (&number, (notes, pipelines, _)) in all.iter() {
+        // SAFETY: our mapped read-back buffer of CRUMB_SLOTS words.
+        let value = unsafe { std::ptr::read_volatile((*data as *const u32).add((number % CRUMB_SLOTS) as usize)) };
+        if value == u32::MAX || value == 0 {
+            continue;
+        }
+        let Some(notes) = notes.upgrade() else { continue };
+        let notes = notes.lock().unwrap_or_else(|e| e.into_inner());
+        let at = value as usize - 1;
+        let _ = write!(text, "\n  list {number}: at noted command {at} of {}", notes.len());
+        for i in at.saturating_sub(2)..=at {
+            if let Some((what, _)) = notes.get(i) {
+                let _ = write!(text, "\n    [{i}] {what}");
+            }
+        }
+        if let Some(p) = pipelines.upgrade() {
+            let _ = write!(text, "\n    pipelines {:?}", p.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+    if text.is_empty() {
+        text = "\n  no list stands begun and unfinished".into();
+    }
+    text
+}
 
 /// The number in the name of a list of ours ("victory host list 7", which the
 /// debug layer ends with a note of its own in brackets).
@@ -4594,9 +4778,12 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let indirects = indirects::Shared::default();
             #[cfg(feature = "diagnostics")]
+            let mut crumb = u32::MAX;
+            #[cfg(feature = "diagnostics")]
             if dred_on() || dred_light() {
                 static NUMBER: AtomicU32 = AtomicU32::new(0);
                 let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+                crumb = number;
                 name(&list, || format!("victory host list {number}"));
                 let mut all = LIST_NOTES.lock().unwrap_or_else(|e| e.into_inner());
                 if number.is_multiple_of(256) {
@@ -4637,6 +4824,8 @@ impl Host {
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
+                #[cfg(feature = "diagnostics")]
+                crumb,
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
             })
@@ -6481,6 +6670,11 @@ impl Host {
                 && fault.PageFaultVA != 0
             {
                 let va = fault.PageFaultVA;
+                // Intel Arc: the card's addresses are given out
+                // sign-extended (0xffff8...), its faults in 48 bits
+                // (0x8000...): put the upper bits back, or the books below
+                // look in the wrong place and find nothing there.
+                let va = if va >> 47 == 1 { va | 0xffff_0000_0000_0000 } else { va };
                 fault_va = Some(va);
                 text.push_str(&format!("; page fault at {va:#x}"));
                 for (what, head) in [
@@ -6851,6 +7045,8 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        #[cfg(feature = "diagnostics")]
+        self.crumb_write(u32::MAX, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -7428,13 +7624,50 @@ impl HostList {
             }
             copying.insert(key, COPY_DEST);
         }
+        // Alias copies by a compute program (`crate::texture::alias_shader`):
+        // each source read by a shader, each view's texture a copy
+        // destination, and from there as above. One whose textures this
+        // prelude already moves to another state waits for the next.
+        const SHADER_READ: u32 = 0x40;
+        let mut conversions = crate::texture::take_conversions();
+        let mut later = Vec::new();
+        conversions.retain(|c| {
+            let from = legal_state(&c.from.texture, SHADER_READ);
+            let keys = [std::sync::Arc::as_ptr(&c.from) as usize, std::sync::Arc::as_ptr(&c.to) as usize];
+            let ok = keys[0] != keys[1]
+                && copying.get(&keys[0]).is_none_or(|&s| s == from)
+                && copying.get(&keys[1]).is_none_or(|&s| s == COPY_DEST);
+            if !ok {
+                later.push(keys);
+            }
+            ok
+        });
+        for c in &conversions {
+            for (texture, state) in [(&c.from, legal_state(&c.from.texture, SHADER_READ)), (&c.to, COPY_DEST)] {
+                let key = std::sync::Arc::as_ptr(texture) as usize;
+                let real = copying.get(&key).copied().unwrap_or_else(|| texture.state.load(Ordering::Relaxed));
+                if real != state {
+                    to_copy.push(transition(&texture.texture, host_state(real), host_state(state)));
+                    if !states.contains_key(&key) {
+                        barriers.push(transition(&texture.texture, host_state(state), host_state(real)));
+                    }
+                }
+                copying.insert(key, state);
+            }
+            for object in c.objects() {
+                self.keep(object);
+            }
+        }
+        if !later.is_empty() {
+            tracing::debug!(count = later.len(), "alias conversions left for the next prelude");
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && conversions.is_empty() {
             return None;
         }
         let mut held = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
@@ -7467,6 +7700,9 @@ impl HostList {
                 for (upload, _) in uploads {
                     upload.record(list);
                 }
+                if !conversions.is_empty() {
+                    crate::texture::record_conversions(list, &conversions);
+                }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
@@ -7495,6 +7731,24 @@ impl HostList {
         self.note(what, Some(range));
     }
 
+    /// Writes `value` into the list's slot of [crumbs] from the card (`mode`:
+    /// when the commands before have begun, or ended).
+    #[cfg(feature = "diagnostics")]
+    fn crumb_write(&self, value: u32, mode: D3D12_WRITEBUFFERIMMEDIATE_MODE) {
+        let Some((buffer, _)) = crumbs() else { return };
+        if self.crumb == u32::MAX {
+            return;
+        }
+        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else { return };
+        let at = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
+            // SAFETY: a live buffer.
+            Dest: unsafe { buffer.GetGPUVirtualAddress() } + 4 * u64::from(self.crumb % CRUMB_SLOTS),
+            Value: value,
+        };
+        // SAFETY: an open list and our read-back buffer, always in the copy destination state.
+        unsafe { list2.WriteBufferImmediate(1, &at, Some(&mode)) };
+    }
+
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
         if !dred_on() {
@@ -7516,6 +7770,7 @@ impl HostList {
             unsafe {
                 self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
             };
+            self.crumb_write(at + 1, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
             self.notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -10175,8 +10430,8 @@ impl Meter {
         let Some(caption) = &self.caption else { return };
         // With frame generation showing more frames than are rendered, both rates.
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | VIctory-NVIDIA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
-            per => format!(" | VIctory-NVIDIA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
+            1 => format!(" | VIctory-INTEL {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
+            per => format!(" | VIctory-INTEL {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
         };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
@@ -10478,6 +10733,7 @@ impl Host {
                 (texture, state_u32),
                 composed && overlay.is_some(),
             );
+            crate::streamline::xefg::before_present(list, [width, height], format, (texture, state_u32), composed && overlay.is_some());
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -10513,6 +10769,7 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
+            crate::streamline::xefg::present_starting();
             let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             if shown.is_err() && p.presents_tearing {
                 // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
@@ -10525,6 +10782,7 @@ impl Host {
                 tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
             }
             crate::streamline::present_returned(called);
+            crate::streamline::xefg::present_done();
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
@@ -10578,7 +10836,9 @@ impl Host {
             };
             // FSR 3 frame generation (where DLSS Frame Generation does not
             // run): FidelityFX's frame interpolation swap chain.
-            let fsr = crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &desc);
+            // Intel XeSS-FG first (VICTORY_XEFG=1): its proxy swap chain.
+            let fsr = crate::streamline::xefg::swap_chain(&self.device, &factory, &self.queue, hwnd, &desc)
+                .or_else(|| crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &desc));
             // With frame generation, through Streamline's factory proxy and
             // on its queue proxy: the swap chain is its proxy.
             let proxied = if fsr.is_some() { None } else { crate::streamline::swap_chain_factory(&factory) }.map(|(proxy, queue)| {

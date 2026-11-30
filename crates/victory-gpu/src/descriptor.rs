@@ -943,7 +943,8 @@ impl RtvRecord {
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC> {
         const TEXTURE_2D: u32 = 4;
-        self.host_desc(TEXTURE_2D)
+        // An array: MipSlice, FirstArraySlice, ArraySize, PlaneSlice.
+        self.host_desc(TEXTURE_2D, (5, 4))
     }
 
     /// The depth view description in the host's type (the same layout).
@@ -952,26 +953,32 @@ impl RtvRecord {
         &self,
     ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
         const TEXTURE_2D: u32 = 3;
-        self.host_desc(TEXTURE_2D)
+        // An array: Flags, then MipSlice, FirstArraySlice, ArraySize.
+        self.host_desc(TEXTURE_2D, (4, 5))
     }
 
     /// The description words as a host type, the format as the host has it.
     /// Without one, a typeless host copy gets a 2D view (`dimension`) in
-    /// the title's format, which the host needs spelled out.
+    /// the title's format, which the host needs spelled out; a texture of
+    /// several slices gets an array view of all of them (`array`: its
+    /// dimension and the word of its slice count), as a view made without
+    /// a description has. A 2D view saw slice 0 alone: the mesh programs
+    /// that pick their slice wrote the others outside the view, which an
+    /// Arc A770 answered with page faults at addresses of nothing of ours
+    /// (shadows into a 256x256 depth texture of six slices, every run).
     #[cfg(windows)]
-    fn host_desc<T>(&self, dimension: u32) -> Option<T> {
+    fn host_desc<T>(&self, dimension: u32, array: (u32, usize)) -> Option<T> {
         assert!(size_of::<T>() <= size_of::<[u32; 6]>());
         let mut words = if self.described != 0 {
             self.desc
         } else {
-            [
-                crate::resource::view_format(self.resource)?,
-                dimension,
-                0,
-                0,
-                0,
-                0,
-            ]
+            let mut words = [crate::resource::view_format(self.resource)?, dimension, 0, 0, 0, 0];
+            let slices = crate::resource::slices_2d(self.resource);
+            if slices > 1 {
+                words[1] = array.0;
+                words[array.1] = slices;
+            }
+            words
         };
         // A target or depth view: of a target, in its stand-in format.
         words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));
