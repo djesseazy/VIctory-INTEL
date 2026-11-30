@@ -113,6 +113,17 @@ struct SleepParams {
     bits: u32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct Properties {
+    required_descriptor_count: u32,
+    temp_buffer_heap_size: u64,
+    temp_texture_heap_size: u64,
+    constant_buffer_size: u64,
+    max_supported_interpolations: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<Properties>() == 40);
 const _: () = assert!(std::mem::size_of::<InitParams>() == 72);
 const _: () = assert!(std::mem::size_of::<ResourceData>() == 40);
 const _: () = assert!(std::mem::size_of::<FrameConstants>() == 152);
@@ -142,6 +153,7 @@ struct Functions {
     last_status: unsafe extern "C" fn(handle: Handle, status: *mut PresentStatus) -> i32,
     set_latency_reduction: unsafe extern "C" fn(handle: Handle, xell: Handle) -> i32,
     set_logging: unsafe extern "C" fn(handle: Handle, level: i32, callback: LogCallback, user: *mut c_void) -> i32,
+    properties: unsafe extern "C" fn(handle: Handle, properties: *mut Properties) -> i32,
     xell_create: unsafe extern "C" fn(device: *mut c_void, out: *mut Handle) -> i32,
     xell_set_sleep_mode: unsafe extern "C" fn(context: Handle, params: *const SleepParams) -> i32,
     xell_marker: unsafe extern "C" fn(context: Handle, frame_id: u32, marker: u32) -> i32,
@@ -173,16 +185,27 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static FRAME: AtomicU32 = AtomicU32::new(1);
 /// Frames shown by the last present (2 with a generated one).
 static SHOWN: AtomicU32 = AtomicU32::new(1);
+/// Frames made between each two rendered, as the swap chain was set up.
+static INTERPOLATED: AtomicU32 = AtomicU32::new(1);
 // Since the last frame-rate line.
 static PRESENTS_ON: AtomicU64 = AtomicU64::new(0);
 static PRESENTS_OFF: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static LAST_RESULT: Mutex<i32> = Mutex::new(0);
 
-/// `VICTORY_XEFG=1` (with XeSS Super Resolution: its upscaling gives the inputs).
+/// `VICTORY_XEFG=2`, `3` or `4` (`1`: 2): frames shown for each one rendered, with XeSS
+/// Super Resolution on (its upscaling gives the inputs). 0 when not asked.
+pub fn times() -> u32 {
+    static TIMES: OnceLock<u32> = OnceLock::new();
+    *TIMES.get_or_init(|| {
+        let n = std::env::var("VICTORY_XEFG").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+        if n == 0 || !crate::xess::enabled() { 0 } else { n.clamp(2, 4) }
+    })
+}
+
+/// Whether XeSS-FG is asked (`VICTORY_XEFG`, [`times`]).
 pub fn asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("VICTORY_XEFG").is_ok_and(|v| v.trim() == "1") && crate::xess::enabled())
+    times() != 0
 }
 
 /// Whether our presents go through XeSS-FG's swap chain.
@@ -258,6 +281,7 @@ fn load() -> Result<Functions, String> {
         last_status: get!(f, FG_DLL, c"xefgSwapChainGetLastPresentStatus"),
         set_latency_reduction: get!(f, FG_DLL, c"xefgSwapChainSetLatencyReduction"),
         set_logging: get!(f, FG_DLL, c"xefgSwapChainSetLoggingCallback"),
+        properties: get!(f, FG_DLL, c"xefgSwapChainGetProperties"),
         xell_create: get!(x, XELL_DLL, c"xellD3D12CreateContext"),
         xell_set_sleep_mode: get!(x, XELL_DLL, c"xellSetSleepMode"),
         xell_marker: get!(x, XELL_DLL, c"xellAddMarkerData"),
@@ -343,10 +367,22 @@ pub(crate) fn swap_chain(
     }
     let ui_mode = std::env::var("VICTORY_XEFG_UI").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
     let flags = init_flags();
+    // Frames made between each two rendered: as asked, at most what this card and driver take
+    // (Intel Graphics Software may lower it).
+    let mut properties = Properties::default();
+    // SAFETY: a made context and a structure to fill.
+    let code = unsafe { (f.properties)(fg, &mut properties) };
+    let most = if code == SUCCESS { properties.max_supported_interpolations.max(1) } else { 1 };
+    let wanted = times() - 1;
+    let interpolations = wanted.min(most);
+    if interpolations < wanted {
+        tracing::warn!(asked = wanted + 1, most = most + 1, "XeSS-FG: this card or driver shows fewer frames for each rendered one than asked");
+    }
+    INTERPOLATED.store(interpolations, Relaxed);
     let params = InitParams {
         application_swap_chain: std::ptr::null_mut(),
         init_flags: flags,
-        max_interpolated_frames: 1,
+        max_interpolated_frames: interpolations,
         creation_node_mask: 0,
         visible_node_mask: 0,
         temp_buffer_heap: std::ptr::null_mut(),
@@ -382,6 +418,8 @@ pub(crate) fn swap_chain(
         format = desc.Format.0,
         flags = format_args!("{flags:#x}"),
         ui_mode,
+        shown_per_rendered = interpolations + 1,
+        card_most = most + 1,
         "XeSS-FG: our swap chain is XeSS-FG's (frame generation with XeLL)"
     );
     Some(swap_chain)

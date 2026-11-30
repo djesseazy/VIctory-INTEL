@@ -88,7 +88,7 @@ Series build v1.0.2.1 (the folder with `game_scarlett_master.exe`).
 | Row | Values | What |
 |---|---|---|
 | XESS UPSCALING (INTEL) | QUALITY, BALANCED, PERFORMANCE, OFF | QUALITY renders at 1280x720, BALANCED at 1114x626, PERFORMANCE at 960x540, all to 1920x1080. OFF: the game's own FSR |
-| XESS FRAME GENERATION | OFF, ON | one generated frame between each two rendered (about twice the fps, a little more input lag). Needs XeSS upscaling on |
+| XESS FRAME GENERATION | OFF, 2X, 3X, 4X | 1 to 3 generated frames between each two rendered (2x to 4x the fps shown, a little more input lag). The most the card and driver take is used if less; the log says how many (`shown_per_rendered`). Needs XeSS upscaling on |
 | FRAME RATE CAP | NONE, 120, 60, 30 | 30 is the game's own |
 | FPS AT THE TOP, STATS PANEL | ON, OFF | live |
 | FULLSCREEN, MOUSE CAPTURE, ENGLISH KEYBOARD | ON, OFF | |

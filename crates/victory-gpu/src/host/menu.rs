@@ -99,8 +99,8 @@ const ABOUT_XESS: [&str; 3] = [
 /// Intel XeSS frame generation (`VICTORY_XEFG`, `crate::streamline::xefg`).
 const XEFG: &str = "VICTORY_XEFG";
 const ABOUT_XEFG: [&str; 3] = [
-    "XESS FRAME GENERATION SHOWS A MADE FRAME BETWEEN EACH TWO",
-    "THE GAME RENDERS: ABOUT TWICE THE FPS, A LITTLE MORE LAG.",
+    "XESS FRAME GENERATION MAKES FRAMES BETWEEN THOSE THE GAME",
+    "RENDERS: 2X, 3X OR 4X THE FPS SHOWN, A LITTLE MORE LAG.",
     "IT NEEDS XESS UPSCALING ON, AND LIBXESS_FG + LIBXELL.DLL.",
 ];
 /// The console, and the picture row of the Series X (the Series S renders at 1280x720).
@@ -131,7 +131,7 @@ const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 const ITEMS: &[Item] = &[
     // The launcher's own choices.
     Item { var: XESS, label: "XESS UPSCALING (INTEL)", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("0", "OFF (THE GAME OWN)")], live: false },
-    Item { var: XEFG, label: "XESS FRAME GENERATION", values: UNSET_ON, live: false },
+    Item { var: XEFG, label: "XESS FRAME GENERATION", values: &[("", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X")], live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
     Item { var: "VICTORY_FPS_LINE", label: "FPS AT THE TOP", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
