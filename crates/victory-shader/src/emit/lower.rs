@@ -1549,12 +1549,39 @@ fn wave_pin() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_PIN").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_WAVE_PIN=lanes`: the pin only for programs where the wave's width shows (they
+/// use LDS or a wave operation); the others, whose lanes never see each other, keep the
+/// driver's choice of width. On an Arc, waves of 32 double the registers a thread holds
+/// against the narrower waves its compiler picks for heavy programs, which can then spill.
+fn wave_pin_lanes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WAVE_PIN").is_ok_and(|v| v.trim() == "lanes"))
+}
+
+thread_local! {
+    /// The program being lowered got waves of 32 from [`wave_pin`] alone.
+    static PINNED_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start,
 /// what it writes for the console's own hardware, and whether it lacks
 /// barycentrics.
 pub fn host_settings() -> [u32; 6] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna(), u32::from(!host_barycentrics()), if wave_pin() { host_min_wave() } else { 32 }]
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(!host_barycentrics()),
+        if !wave_pin() {
+            32
+        } else if wave_pin_lanes() {
+            host_min_wave() + 1000
+        } else {
+            host_min_wave()
+        },
+    ]
 }
 
 static HOST_NO_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2044,9 +2071,11 @@ impl<'a> Lower<'a> {
             // console's lanes that share LDS without barriers (they run in step on the
             // console) read what others had not written yet: wrong 8x8 tiles over the
             // skin, every frame (`VICTORY_WAVE_PIN=0`: the driver's choice, as before).
-            if s.wave_size.is_none() && host_min_wave() < 32 && host_max_wave() >= 32 && wave_pin() {
+            let alone = s.wave_size.is_none() && host_min_wave() < 32 && host_max_wave() >= 32 && wave_pin();
+            if alone {
                 s.wave_size = Some(32);
             }
+            PINNED_ALONE.set(alone);
             // A program with group barriers on such a host: every exit goes through the drain
             // ([`exit_drain`]).
             let barriers = split_lds
@@ -3004,6 +3033,18 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
+        // `VICTORY_WAVE_PIN=lanes`: a program pinned to waves of 32 only by [`wave_pin`]
+        // whose lanes turned out never to meet (no LDS, no wave operation) is let go.
+        if wave_pin_lanes()
+            && PINNED_ALONE.replace(false)
+            && self.s.lds_dwords == 0
+            && self.s.flags & flags::WAVE_OPS == 0
+        {
+            self.s.wave_size = None;
+            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                eprintln!("WAVE-PIN-FREED");
+            }
+        }
         let wave_size = self.s.wave_size;
         Ok(Lowered {
             wave_size,
