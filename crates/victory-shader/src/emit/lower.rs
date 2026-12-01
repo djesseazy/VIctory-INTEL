@@ -1394,17 +1394,33 @@ pub fn with_shader_name<R>(name: &str, f: impl FnOnce() -> R) -> R {
     };
     // (`VICTORY_DRAINED_SHADERS`: programs drained whatever `VICTORY_DRAINED_FORMS` says.)
     let drained = std::env::var("VICTORY_DRAINED_SHADERS").is_ok_and(|list| list.split(',').any(|h| h.trim() == name));
+    // (`VICTORY_UNPIN_SHADERS`: the forced 32-lane wave is dropped for these, so the host compiler
+    // picks the SIMD width of a group that is one console wave with no shared memory and no barriers.
+    // On the Arc a SIMD16 compile of a heavy gather lifts occupancy and hides texture latency.)
+    let unpinned = std::env::var("VICTORY_UNPIN_SHADERS").is_ok_and(|list| list.split(',').any(|h| h.trim() == name));
     let was = PREFER_LOCAL.replace(listed);
     let was_drained = DRAINED_HERE.replace(drained);
+    let was_unpinned = UNPIN_HERE.replace(unpinned);
     let r = f();
     PREFER_LOCAL.set(was);
     DRAINED_HERE.set(was_drained);
+    UNPIN_HERE.set(was_unpinned);
     r
+}
+
+/// Whether the program being translated is named in `VICTORY_UNPIN_SHADERS` ([`with_shader_name`]).
+pub(super) fn unpin_here() -> bool {
+    UNPIN_HERE.get()
 }
 
 thread_local! {
     /// The program being translated is in `VICTORY_DRAINED_SHADERS` ([`with_shader_name`]).
     static DRAINED_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// The program being translated is in `VICTORY_UNPIN_SHADERS` ([`with_shader_name`]).
+    static UNPIN_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
@@ -2071,9 +2087,20 @@ impl<'a> Lower<'a> {
             // console's lanes that share LDS without barriers (they run in step on the
             // console) read what others had not written yet: wrong 8x8 tiles over the
             // skin, every frame (`VICTORY_WAVE_PIN=0`: the driver's choice, as before).
-            let alone = s.wave_size.is_none() && host_min_wave() < 32 && host_max_wave() >= 32 && wave_pin();
+            // `VICTORY_UNPIN_SHADERS`: drop the pin for this program, but only where it is safe —
+            // one console wave (no split halves), no shared memory and no group barrier — so the
+            // host picks the SIMD width. A listed program that shares LDS or has a barrier keeps
+            // its pin (dropping it there would corrupt the group or hang it).
+            let unpin = unpin_here()
+                && !split_lds
+                && s.lds_dwords == 0
+                && !p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name() == "s_barrier"));
+            let alone = s.wave_size.is_none() && host_min_wave() < 32 && host_max_wave() >= 32 && wave_pin() && !unpin;
             if alone {
                 s.wave_size = Some(32);
+            }
+            if unpin {
+                s.wave_size = None;
             }
             PINNED_ALONE.set(alone);
             // A program with group barriers on such a host: every exit goes through the drain
