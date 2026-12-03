@@ -2002,7 +2002,13 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
             .unwrap_or(DYNAMIC << 2)
     });
     if null < PORTABLE_VIEWS {
-        return DYNAMIC;
+        // A capped host heap (Intel Arc, NVIDIA): 393,216, leaving the title 606,783.
+        // [`DYNAMIC`] ran out as a new area streamed in (upstream d7c2d8a7: up to 1,900
+        // draws dropped in five seconds, see-through patches; an Arc B580 report of
+        // 2026-12-02 shows the same refusal). `VICTORY_DYNAMIC_SLOTS` sets it here too.
+        let set = std::env::var("VICTORY_DYNAMIC_SLOTS").ok().and_then(|v| v.trim().parse::<u32>().ok());
+        let want = set.unwrap_or(DYNAMIC + (DYNAMIC >> 1));
+        return want.clamp(DYNAMIC, null / 2) & !1;
     }
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
