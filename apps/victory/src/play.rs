@@ -104,6 +104,9 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT_SPECULAR", "1"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
+    // NaN and infinity in written colours become 0 (no black blobs spread by
+    // blur and the temporal upscaler, no white-out through bloom or exposure)
+    ("VICTORY_NAN_SCRUB", "1"),
     // Left out: the decal heap's defragmentation and the heat-haze pass
     ("VICTORY_LEAVE_OUT", "02384a60fda6f2d0,731a39171b568298"),
     // Pipelines the title makes are written down, for `victory warm`

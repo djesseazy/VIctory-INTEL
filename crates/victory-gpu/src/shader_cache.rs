@@ -77,6 +77,8 @@ fn build() -> [u8; 32] {
             "VICTORY_STRICT_JOINS",
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_PAIR_MEET",
+            "VICTORY_UNIFORM_MEET",
+            "VICTORY_NAN_SCRUB",
             "VICTORY_EXIT_DRAIN",
             "VICTORY_LATE_EXCHANGE",
             "VICTORY_APPROX_SHADERS",

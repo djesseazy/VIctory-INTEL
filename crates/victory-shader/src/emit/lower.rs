@@ -93,6 +93,13 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_counted(parts, counted_in_threads(parts))
 }
 
+/// `VICTORY_NAN_SCRUB=1` (off by default): see `Lower::scrub_nan`. Ported
+/// from upstream dbe0895a (rorodev6's victory-nvidia-megafork).
+pub(crate) fn nan_scrub() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
+}
+
 /// Whether the title dispatches the program by a count of threads whose last
 /// group may be partial: the structure builder's programs of one dimension.
 /// Their lanes past the count must not run (they count the lanes of a wave
@@ -331,6 +338,10 @@ struct Lower<'a> {
     /// loop a lane can be cut out of): the barrier there keeps its fences
     /// and does not wait for the group ([`super::group_sync`]).
     fence_only: HashSet<usize>,
+    /// Under `pairs` with no loop a lane can be cut out of: per IR block, whether every
+    /// thread of the group is sure to reach it, so a meeting there is a hardware group
+    /// barrier rather than the console wave's LDS poll ([`Self::group_uniform_meet`]).
+    group_uniform_blocks: Option<Vec<bool>>,
     /// A group barrier before every LDS access (a console wave run as two host waves).
     split_lds: bool,
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
@@ -1535,6 +1546,13 @@ fn loop_atomics_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_LOOP_ATOMICS").is_none_or(|v| v != "0"))
 }
 
+/// Whether, with pair meetings, a meeting in a block every thread of the group reaches is a
+/// hardware group barrier (MiniVI #310; `VICTORY_UNIFORM_MEET=0`: the LDS poll everywhere).
+fn uniform_meet_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UNIFORM_MEET").is_none_or(|v| v != "0"))
+}
+
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
@@ -2091,7 +2109,10 @@ impl<'a> Lower<'a> {
             // one console wave (no split halves), no shared memory and no group barrier — so the
             // host picks the SIMD width. A listed program that shares LDS or has a barrier keeps
             // its pin (dropping it there would corrupt the group or hang it).
+            // Nor one that reads other lanes (`console_lanes`): its thread ids are relabelled
+            // from the console's wave size, which an unpinned program does not have.
             let unpin = unpin_here()
+                && !console_lanes
                 && !split_lds
                 && s.lds_dwords == 0
                 && !p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name() == "s_barrier"));
@@ -2119,7 +2140,13 @@ impl<'a> Lower<'a> {
         // do not run, and all of them in a program with a loop closed by a
         // plain jump (a lane still in it at the iteration limit leaves the
         // program there, `abort_block`).
-        let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
+        // With `pairs`, also the blocks every thread of the group reaches: their meetings are a
+        // hardware group barrier instead of the console wave's LDS poll (MiniVI #310,
+        // `VICTORY_UNIFORM_MEET=0` keeps the poll everywhere).
+        let has_barrier = insts().any(|i| i.name() == "s_barrier");
+        let (group_uniform_blocks, fence_only): (Option<Vec<bool>>, HashSet<usize>) = if pairs.is_some()
+            || has_barrier
+        {
             let order = crate::ir::reverse_postorder(&p.blocks);
             let mut place = vec![usize::MAX; p.blocks.len()];
             for (n, &b) in order.iter().enumerate() {
@@ -2138,17 +2165,23 @@ impl<'a> Lower<'a> {
             // (with console waves meeting on their own, a branch one takes wave-wide may be
             // taken another way by the others)
             let all = all_lane_blocks_of(x.st, pairs.is_some());
-            (0..p.blocks.len())
-                .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
-                .filter(|&b| {
-                    cut_short
-                        || all
-                            .as_ref()
-                            .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
-                })
-                .collect()
+            let uniform = if pairs.is_some() && !cut_short && uniform_meet_on() { all.clone() } else { None };
+            let fence_only = if has_barrier {
+                (0..p.blocks.len())
+                    .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
+                    .filter(|&b| {
+                        cut_short
+                            || all
+                                .as_ref()
+                                .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
+                    })
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+            (uniform, fence_only)
         } else {
-            HashSet::new()
+            (None, HashSet::new())
         };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
@@ -2294,6 +2327,7 @@ impl<'a> Lower<'a> {
             flat: None,
             no_barrier,
             fence_only,
+            group_uniform_blocks,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
@@ -4869,6 +4903,14 @@ impl<'a> Lower<'a> {
         NEEDS.with_borrow_mut(|n| *n = needs);
     }
 
+    /// Whether the current IR block is reached by every thread of the group under `pairs`
+    /// (outside lane branches, wave-wide branches and divergent loops, in a program with no
+    /// loop a lane can be cut out of): a meeting there can be the hardware group barrier.
+    fn group_uniform_meet(&self) -> bool {
+        self.pairs.is_some()
+            && self.group_uniform_blocks.as_ref().is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
+    }
+
     /// The two host waves of this thread's console wave meet: what either wrote to LDS
     /// before is seen by both after. A group barrier with an LDS fence; with
     /// [`with_pair_meetings`], the console wave's own meeting: the first lane of each host
@@ -4877,9 +4919,10 @@ impl<'a> Lower<'a> {
     /// until it reaches the next even number, at most [`MEETING_POLLS`] times. (The first
     /// form counted each of the 64 lanes in with an atomic and polled with an atomic per lane:
     /// 11.9 ms a frame for `CS_DefragHeap_ComputeRelocations` alone, run 184458.) The code
-    /// after it is in a new block ([`Self::cur`]).
+    /// after it is in a new block ([`Self::cur`]). In a block every thread of the group
+    /// reaches ([`Self::group_uniform_meet`]) it is a hardware group barrier.
     fn meet(&mut self) {
-        if self.pairs.is_none() {
+        if self.pairs.is_none() || self.group_uniform_meet() {
             let c = self.cur;
             self.group_sync(c);
             return;
@@ -4997,10 +5040,11 @@ impl<'a> Lower<'a> {
             let ptr = self.s.m.element(c, lds, dword);
             self.s.m.store(c, ptr, x);
         }
+        let uniform_pair = self.group_uniform_meet();
         self.meet();
         let c = self.cur;
         let two = self.s.m.i32(2);
-        (0..mine.len())
+        let out: Vec<(V, V)> = (0..mine.len())
             .map(|w| {
                 let k = self.s.m.i32(w as u32);
                 let lo = self.s.m.bin(c, Bin::Add, at, k);
@@ -5008,7 +5052,13 @@ impl<'a> Lower<'a> {
                 let (p0, p1) = (self.s.m.element(c, lds, lo), self.s.m.element(c, lds, hi));
                 (self.s.m.load(c, p0), self.s.m.load(c, p1))
             })
-            .collect()
+            .collect();
+        if uniform_pair {
+            // A group barrier does not move the meeting counter on, so the next exchange
+            // would write this same buffer: a second barrier first.
+            self.meet();
+        }
+        out
     }
 
     /// A group barrier with an LDS fence in `block`.
@@ -9862,11 +9912,12 @@ impl<'a> Lower<'a> {
                     let ptr = self.s.m.element(self.cur, lds, k);
                     self.s.m.store(self.cur, ptr, a);
                     self.end_guarded(at, &[]);
+                    let uniform_pair = self.group_uniform_meet();
                     self.meet();
                     let c2 = self.cur;
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
-                    if self.pairs.is_none() {
+                    if self.pairs.is_none() || uniform_pair {
                         self.meet();
                     }
                     return int(self, r);
@@ -12071,6 +12122,10 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            // `VICTORY_NAN_SCRUB=1` (see `scrub_nan`).
+            for v in &mut vals {
+                *v = self.scrub_nan(*v);
+            }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -13275,6 +13330,24 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// With `VICTORY_NAN_SCRUB=1` (off by default), `f` or 0 where it is NaN or an
+    /// infinity. Used on the colours pixel shaders write and on float image stores: a NaN
+    /// that reaches the title's bloom, blur or temporal upscaler spreads into black patches
+    /// that stay in its history; an infinity through bloom or the exposure turns the
+    /// picture white. Not what the console does, so it is a switch; in the shader cache key.
+    fn scrub_nan(&mut self, f: V) -> V {
+        if !nan_scrub() {
+            return f;
+        }
+        // |f| >= inf, unordered: true for NaN too.
+        let c = self.cur;
+        let a = self.unary(6, f);
+        let inf = self.s.m.f32(0x7f80_0000);
+        let bad = self.s.m.cmp(c, pred::UGE, a, inf);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, bad, zero, f)
+    }
+
     fn export(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let e = *self
             .exports
@@ -13460,6 +13533,8 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        // A colour a pixel shader writes (`VICTORY_NAN_SCRUB`).
+        let colour = self.s.pixel && matches!(e.target, Target::Color(_));
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
@@ -13478,12 +13553,19 @@ impl<'a> Lower<'a> {
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
             let (suffix, x) = match el.comp {
-                9 if half.is_some() => (".f32", self.as_float(x)),
+                9 if half.is_some() => {
+                    let f = self.as_float(x);
+                    (".f32", if colour { self.scrub_nan(f) } else { f })
+                }
                 9 => {
                     let f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
+                    // `VICTORY_NAN_SCRUB=1`: a colour a pixel shader writes is 0 where it is
+                    // NaN or infinite, so one bad value does not spread through the title's
+                    // blur, exposure and temporal passes.
+                    let f = if colour { self.scrub_nan(f) } else { f };
                     (".f32", f)
                 }
                 _ => (".i32", x),
