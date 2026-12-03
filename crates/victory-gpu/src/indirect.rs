@@ -201,6 +201,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (biggest >= (1u << 22)) {
             budget.InterlockedMax(16, biggest, told);
         }
+        // Diagnostics (VICTORY_INDIRECT_COUNT_EMPTY=1): the records looked at, and
+        // those that ask for nothing (no vertices, instances or groups).
+        if (COUNT_EMPTY) {
+            uint empty = 0;
+            for (uint e = 0; e < n; e++) {
+                empty += costs[e] == 0 ? 1u : 0u;
+            }
+            budget.InterlockedAdd(20, n, told);
+            if (empty > 0) {
+                budget.InterlockedAdd(24, empty, told);
+            }
+        }
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && kind > 2 && n > 0) {
@@ -314,10 +326,23 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// Whether the clamp counts the records it looks at and those that ask for
+/// nothing (`VICTORY_INDIRECT_COUNT_EMPTY=1`, a diagnostic: the frame line
+/// "indirect records looked at").
+pub(crate) fn count_empty() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_INDIRECT_COUNT_EMPTY").is_ok_and(|v| v == "1"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define COUNT_EMPTY {}\n{source}",
+        widest(amd(device)),
+        rest(),
+        u32::from(count_empty())
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.

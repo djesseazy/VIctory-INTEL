@@ -156,6 +156,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (biggest >= (1u << 22)) {
             budget.InterlockedMax(16, biggest, told);
         }
+        // Diagnostics (VICTORY_INDIRECT_COUNT_EMPTY=1): the records looked at, and
+        // those that ask for nothing (no vertices, instances or groups).
+        if (COUNT_EMPTY) {
+            uint empty = 0;
+            for (uint e = 0; e < n; e++) {
+                empty += costs[e] == 0 ? 1u : 0u;
+            }
+            budget.InterlockedAdd(20, n, told);
+            if (empty > 0) {
+                budget.InterlockedAdd(24, empty, told);
+            }
+        }
     }
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && n > 0 && all_asked > 0) {

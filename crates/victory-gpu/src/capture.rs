@@ -12,7 +12,13 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 pub(crate) fn folder() -> Option<&'static PathBuf> {
     static FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     FOLDER
-        .get_or_init(|| std::env::var_os("VICTORY_CAPTURE").map(PathBuf::from))
+        .get_or_init(|| {
+            let folder = std::env::var_os("VICTORY_CAPTURE").map(PathBuf::from)?;
+            if let Err(error) = std::fs::create_dir_all(&folder) {
+                tracing::warn!(%error, path = %folder.display(), "capture folder not made");
+            }
+            Some(folder)
+        })
         .as_ref()
 }
 
@@ -47,7 +53,36 @@ pub(crate) fn listed(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    named || hot(n) || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+}
+
+/// With `VICTORY_CAPTURE_KEY=1` (and a capture folder): F10 held marks the
+/// frames two to four after the one being built as listed (so they are
+/// recorded whole from their start, and the title's lists recorded a frame
+/// ahead of their present land in one of them), at most once every 120
+/// frames.
+fn hot(n: u64) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static HOT: AtomicU64 = AtomicU64::new(u64::MAX);
+    if !*ON.get_or_init(|| folder().is_some() && std::env::var_os("VICTORY_CAPTURE_KEY").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let hot = HOT.load(Relaxed);
+    if hot != u64::MAX && (hot..=hot + 2).contains(&n) {
+        return true;
+    }
+    #[cfg(windows)]
+    if hot == u64::MAX || n > hot.saturating_add(120) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F10};
+        // SAFETY: a plain query of the key's state.
+        if unsafe { GetAsyncKeyState(i32::from(VK_F10)) } < 0
+            && HOT.compare_exchange(hot, n + 2, Relaxed, Relaxed).is_ok()
+        {
+            tracing::warn!(frame = n + 2, "F10: this frame and the next two, with their targets, are saved (VICTORY_CAPTURE_KEY)");
+        }
+    }
+    false
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to
